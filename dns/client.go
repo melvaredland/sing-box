@@ -44,6 +44,8 @@ type Client struct {
 	cacheLock          compatible.Map[dns.Question, chan struct{}]
 	transportCache     freelru.Cache[transportCacheKey, *dns.Msg]
 	transportCacheLock compatible.Map[dns.Question, chan struct{}]
+	serveStale         bool
+	serveExpiredTTL    uint32
 }
 
 type ClientOptions struct {
@@ -55,6 +57,8 @@ type ClientOptions struct {
 	ClientSubnet     netip.Prefix
 	RDRC             func() adapter.RDRCStore
 	Logger           logger.ContextLogger
+	ServeStale       bool
+	ServeExpiredTTL  uint32
 }
 
 func NewClient(options ClientOptions) *Client {
@@ -66,6 +70,8 @@ func NewClient(options ClientOptions) *Client {
 		clientSubnet:     options.ClientSubnet,
 		initRDRCFunc:     options.RDRC,
 		logger:           options.Logger,
+		serveStale:       options.ServeStale,
+		serveExpiredTTL:  options.ServeExpiredTTL,
 	}
 	if client.timeout == 0 {
 		client.timeout = C.DNSTimeout
@@ -170,10 +176,14 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 				}()
 			}
 		}
-		response, ttl := c.loadResponse(question, transport)
+		response, ttl, needRefresh := c.loadResponseWithRefresh(question, transport)
 		if response != nil {
 			logCachedResponse(c.logger, ctx, response, ttl)
 			response.Id = message.Id
+			if needRefresh && c.serveStale {
+				// Perform background refresh for stale cache
+				go c.backgroundRefresh(context.Background(), transport, message, options, responseChecker)
+			}
 			return response, nil
 		}
 	}
@@ -434,6 +444,109 @@ func (c *Client) questionCache(question dns.Question, transport adapter.DNSTrans
 	return MessageToAddresses(response), nil
 }
 
+func (c *Client) loadResponseWithRefresh(question dns.Question, transport adapter.DNSTransport) (*dns.Msg, int, bool) {
+	var (
+		response *dns.Msg
+		loaded   bool
+	)
+	if c.disableExpire {
+		if !c.independentCache {
+			response, loaded = c.cache.Get(question)
+		} else {
+			response, loaded = c.transportCache.Get(transportCacheKey{
+				Question:     question,
+				transportTag: transport.Tag(),
+			})
+		}
+		if !loaded {
+			return nil, 0, false
+		}
+		return response.Copy(), 0, false
+	} else {
+		var expireAt time.Time
+		if !c.independentCache {
+			response, expireAt, loaded = c.cache.GetWithLifetime(question)
+		} else {
+			response, expireAt, loaded = c.transportCache.GetWithLifetime(transportCacheKey{
+				Question:     question,
+				transportTag: transport.Tag(),
+			})
+		}
+		if !loaded {
+			return nil, 0, false
+		}
+		timeNow := time.Now()
+		if timeNow.After(expireAt) {
+			// Cache expired, check if we can serve stale
+			if c.serveStale {
+				// Check if stale cache is still within serveExpiredTTL (0 means never expire)
+				if c.serveExpiredTTL == 0 || timeNow.Sub(expireAt).Seconds() <= float64(c.serveExpiredTTL) {
+					// Return stale cache with TTL set to 0 and mark for refresh
+					response = response.Copy()
+					for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+						for _, record := range recordList {
+							record.Header().Ttl = 0
+						}
+					}
+					return response, 0, true
+				}
+			}
+			if !c.independentCache {
+				c.cache.Remove(question)
+			} else {
+				c.transportCache.Remove(transportCacheKey{
+					Question:     question,
+					transportTag: transport.Tag(),
+				})
+			}
+			return nil, 0, false
+		}
+		var originTTL int
+		for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+			for _, record := range recordList {
+				if originTTL == 0 || record.Header().Ttl > 0 && int(record.Header().Ttl) < originTTL {
+					originTTL = int(record.Header().Ttl)
+				}
+			}
+		}
+		nowTTL := int(expireAt.Sub(timeNow).Seconds())
+		if nowTTL < 0 {
+			nowTTL = 0
+		}
+		response = response.Copy()
+		if originTTL > 0 {
+			duration := uint32(originTTL - nowTTL)
+			for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+				for _, record := range recordList {
+					record.Header().Ttl = record.Header().Ttl - duration
+				}
+			}
+		} else {
+			for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+				for _, record := range recordList {
+					record.Header().Ttl = uint32(nowTTL)
+				}
+			}
+		}
+		return response, nowTTL, false
+	}
+}
+
+func (c *Client) backgroundRefresh(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(responseAddrs []netip.Addr) bool) {
+	// Create a copy of the message for the background refresh
+	refreshMessage := message.Copy()
+	if c.logger != nil {
+		c.logger.DebugContext(ctx, "background refresh for stale DNS cache: ", refreshMessage.Question[0].Name)
+	}
+	// Perform the exchange without cache to get fresh data
+	_, err := transport.Exchange(ctx, refreshMessage)
+	if err == nil && c.logger != nil {
+		c.logger.DebugContext(ctx, "background refresh completed for: ", refreshMessage.Question[0].Name)
+	} else if err != nil && c.logger != nil {
+		c.logger.DebugContext(ctx, "background refresh failed for: ", refreshMessage.Question[0].Name, ", error: ", err)
+	}
+}
+
 func (c *Client) loadResponse(question dns.Question, transport adapter.DNSTransport) (*dns.Msg, int) {
 	var (
 		response *dns.Msg
@@ -467,6 +580,20 @@ func (c *Client) loadResponse(question dns.Question, transport adapter.DNSTransp
 		}
 		timeNow := time.Now()
 		if timeNow.After(expireAt) {
+			// Cache expired, check if we can serve stale
+			if c.serveStale {
+				// Check if stale cache is still within serveExpiredTTL (0 means never expire)
+				if c.serveExpiredTTL == 0 || timeNow.Sub(expireAt).Seconds() <= float64(c.serveExpiredTTL) {
+					// Return stale cache with TTL set to 0 to indicate it's expired
+					response = response.Copy()
+					for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+						for _, record := range recordList {
+							record.Header().Ttl = 0
+						}
+					}
+					return response, 0
+				}
+			}
 			if !c.independentCache {
 				c.cache.Remove(question)
 			} else {

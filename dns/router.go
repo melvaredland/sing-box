@@ -65,7 +65,9 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 			}
 			return cacheFile
 		},
-		Logger: router.logger,
+		Logger:          router.logger,
+		ServeStale:      options.DNSClientOptions.ServeStale,
+		ServeExpiredTTL: options.DNSClientOptions.ServeExpiredTTL,
 	})
 	if options.ReverseMapping {
 		router.dnsReverseMapping = common.Must1(freelru.NewSharded[netip.Addr, string](1024, maphash.NewHasher[netip.Addr]().Hash32))

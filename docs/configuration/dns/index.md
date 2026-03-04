@@ -27,6 +27,8 @@ icon: material/alert-decagram
     "cache_capacity": 0,
     "reverse_mapping": false,
     "client_subnet": "",
+    "serve_stale": false,
+    "serve_expired_ttl": 0,
     "fakeip": {}
   }
 }
@@ -89,3 +91,15 @@ Append a `edns0-subnet` OPT extra record with the specified IP prefix to every q
 If value is an IP address instead of prefix, `/32` or `/128` will be appended automatically.
 
 Can be overrides by `servers.[].client_subnet` or `rules.[].client_subnet`.
+
+#### serve_stale
+
+Enable optimistic DNS caching (serve stale) to return expired cache records immediately while refreshing them in background.
+
+Only effective when DNS caching is enabled (not disabled by `disable_cache`).
+
+#### serve_expired_ttl
+
+TTL in seconds for serving stale cache records. Default is `0` (never expire).
+
+When a DNS cache record has expired, but is still within the `serve_expired_ttl` window, the stale record will be returned immediately with TTL set to 0, and a background refresh will be triggered to update the cache with fresh data.

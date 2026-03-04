@@ -27,6 +27,8 @@ icon: material/alert-decagram
     "cache_capacity": 0,
     "reverse_mapping": false,
     "client_subnet": "",
+    "serve_stale": false,
+    "serve_expired_ttl": 0,
     "fakeip": {}
   }
 }
@@ -87,6 +89,18 @@ LRU 缓存容量。
 如果值是 IP 地址而不是前缀，则会自动附加 `/32` 或 `/128`。
 
 可以被 `servers.[].client_subnet` 或 `rules.[].client_subnet` 覆盖。
+
+#### serve_stale
+
+启用 DNS 乐观缓存，在缓存过期时立即返回过期记录，并在后台刷新缓存。
+
+仅当 DNS 缓存启用时有效（不被 `disable_cache` 禁用）。
+
+#### serve_expired_ttl
+
+乐观缓存的有效期，单位为秒，默认值为 `0`（永不过期）。
+
+当 DNS 缓存记录已过期，但仍在 `serve_expired_ttl` 时间窗口内时，将立即返回过期记录（TTL 设置为 0），并触发后台刷新任务以获取最新数据。
 
 #### fakeip
 
